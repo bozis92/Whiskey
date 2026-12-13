@@ -496,6 +496,28 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // Fork diagnostics: what lies in the PC's memory instead of the card's,
+    // by the system's count and by the layer's pools, and the copies'
+    // placement line.
+    let pools_pc = a
+        .largest(crate::hostmem::Place::Pc)
+        .iter()
+        .map(|(pool, bytes)| format!("{pool:?} {}", mb(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shared = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |v| v[3]);
+    let [copies_card, copies_card_most] = crate::shadow::card_copy_bytes();
+    tracing::info!(
+        shared_mb = mb(shared),
+        pools_pc = %pools_pc,
+        pc_total_mb = mb(a.total(crate::hostmem::Place::Pc)),
+        placement_cap_mb = mb(placement_cap(f.budget, upscaler_on())),
+        copies_card_mb = mb(copies_card),
+        copies_card_most_mb = mb(copies_card_most),
+        promoted_mb = mb(placeline::promoted_bytes()),
+        spills_tracked = placeline::spills_tracked(),
+        "card memory summary (fork): the PC's side"
+    );
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,

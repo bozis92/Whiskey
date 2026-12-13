@@ -67,6 +67,18 @@ impl Mark {
 
 static SPILLS: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// Bytes of spilled read-only shadows moved back to the card so far, and the
+/// spilled shadows still tracked: for the card memory summary.
+static PROMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn promoted_bytes() -> u64 {
+    PROMOTED_BYTES.load(Relaxed)
+}
+
+pub(crate) fn spills_tracked() -> u64 {
+    SPILLS.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
+
 /// Called after a shadow is stored, with neither shadow table locked.
 pub(crate) fn note(copy: &Arc<Shadow>) {
     // A recording thread may already have bound the copy after the table
@@ -125,6 +137,7 @@ pub(crate) fn mover() {
         }
     }
     if moved != 0 {
+        PROMOTED_BYTES.fetch_add(moved, Relaxed);
         tracing::debug!(frame, mib = (moved as f64) / ((1 << 20) as f64), "card memory: promoted read-only shadows");
     }
 }
