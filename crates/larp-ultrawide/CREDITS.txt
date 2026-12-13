@@ -1,0 +1,10 @@
+VI-Ultrawide
+============
+
+VODKA's ultrawide support (launcher: Graphics > Ultrawide, or LARP_ULTRAWIDE=1)
+is VI-Ultrawide v0.1.9 by outcome, built into vodka.exe from its source
+(commit 2368fc4).
+
+Project: https://github.com/outcome/VI-Ultrawide
+
+Thanks to outcome for the mod.

@@ -1,0 +1,4 @@
+allowBuilds:
+  esbuild: false
+nodeLinker: hoisted
+storeDir: .pnpm-store
