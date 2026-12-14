@@ -222,7 +222,10 @@ pub(super) fn enabled() -> bool {
 #[cfg(windows)]
 fn sync_active_hooks() {
     let active = enabled();
-    larp_loader::vehicle_notch::set_active(active);
+    // Fork: the R2 throttle notch also runs for the pads SDL drives, which
+    // feel it as a trigger kick (`super::sdl`); the rumble curve stays the
+    // DualSense's alone.
+    larp_loader::vehicle_notch::set_active(active || super::sdl::host_trigger_effects());
     larp_loader::ps5_rumble::set_active(active);
 }
 
@@ -652,7 +655,7 @@ pub(super) fn install_hook() {
     // SAFETY: `base` is the mapped title image (`size` bytes) and title
     // code is not running yet.
     unsafe {
-        larp_loader::vehicle_notch::install(base, size, log, active);
+        larp_loader::vehicle_notch::install(base, size, log, active || super::sdl::host_trigger_effects());
         larp_loader::ps5_rumble::install(base, size, active);
     }
 }
