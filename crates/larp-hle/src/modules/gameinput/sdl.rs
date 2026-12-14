@@ -422,7 +422,10 @@ fn effect_level(effect: PadEffect, axis: i16, pulse: &mut Pulse, now: Instant) -
             let end = end.min(9);
             if pulse.zone < end && zone >= end {
                 pulse.until = Some(now + WEAPON_PULSE);
-                pulse.strength = scale(strength);
+                // The title's strengths are low (2 of 8 on a pistol): with
+                // the resistance's gain, as that kick is.
+                let gain = fx_config().gain;
+                pulse.strength = (u32::from(scale(strength)) * gain / 100).min(u32::from(u16::MAX)) as u16;
             }
             0
         }
