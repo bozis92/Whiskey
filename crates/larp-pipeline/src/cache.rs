@@ -14,6 +14,7 @@ impl CacheKey {
         Self::for_version(converter.id(), converter.version(), input)
     }
 
+    /// The same key for callers that consume their conversion in memory.
     pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(id.as_bytes());
@@ -21,6 +22,11 @@ impl CacheKey {
         h.update(&version.to_le_bytes());
         h.update(input);
         CacheKey(h.finalize())
+    }
+
+    /// The raw digest identifying this conversion.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
     }
 
     pub fn to_hex(&self) -> String {
@@ -62,15 +68,17 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        self.store(&key, &output)
+        self.store(&key, &output)?;
+        Ok(path)
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Publish a completed conversion separately from consuming its result.
-    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<PathBuf> {
+    /// Atomically publish a completed conversion. The caller retains its output
+    /// even on failure.
+    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
         let path = self.path_for(key);
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
@@ -83,12 +91,15 @@ impl Cache {
             .open(&tmp)?;
         let written = file.write_all(output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
             let _ = std::fs::remove_file(&tmp);
+            // Windows can refuse replacement while another writer's result
+            // is open for reading. Only identical contents settle that race.
+            if !std::fs::read(&path).is_ok_and(|bytes| bytes == output) {
+                return Err(error.into());
+            }
         }
-        published?;
-        Ok(path)
+        Ok(())
     }
 }
 
@@ -181,6 +192,8 @@ mod tests {
     #[test]
     fn the_key_depends_on_the_converter_its_version_and_the_input() {
         let key = CacheKey::new(&Reverse::new("a", 1), b"input");
+        assert_eq!(key, CacheKey::for_version("a", 1, b"input"));
+        assert_eq!(key.0, blake3::hash(b"a\0\x01\0\0\0input"));
         assert_eq!(key, CacheKey::new(&Reverse::new("a", 1), b"input"));
         assert_ne!(key, CacheKey::new(&Reverse::new("b", 1), b"input"));
         assert_ne!(key, CacheKey::new(&Reverse::new("a", 2), b"input"));
@@ -191,6 +204,44 @@ mod tests {
             CacheKey::new(&Reverse::new("a", 1), b"b")
         );
         assert_eq!(key.to_hex().len(), 64);
+    }
+
+    #[test]
+    fn failed_rename_cleans_up_and_the_next_store_can_publish() {
+        let scratch = Scratch::new("rename");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let reverse = Reverse::new("reverse", 1);
+        let key = CacheKey::new(&reverse, b"input");
+        let path = cache.path_for(&key);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(cache.get_or_convert(&reverse, b"input").is_err());
+        assert!(files(&scratch.0).is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        cache.store(&key, b"tupni").unwrap();
+        assert_eq!(cache.get_or_convert(&reverse, b"input").unwrap(), path);
+        assert_eq!(reverse.runs(), 1);
+        assert_eq!(std::fs::read(path).unwrap(), b"tupni");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_destination_only_counts_as_published_for_identical_bytes() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let scratch = Scratch::new("locked");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let key = CacheKey::for_version("reverse", 1, b"input");
+        cache.store(&key, b"tupni").unwrap();
+        let path = cache.path_for(&key);
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ without FILE_SHARE_DELETE
+            .open(&path)
+            .unwrap();
+        cache.store(&key, b"tupni").unwrap();
+        assert!(cache.store(&key, b"other").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"tupni");
+        assert_eq!(files(&scratch.0).len(), 1);
     }
 
     #[test]
