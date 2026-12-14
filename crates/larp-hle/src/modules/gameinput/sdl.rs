@@ -25,6 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -170,6 +171,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
 impl Api {
@@ -259,6 +261,29 @@ struct Snapshot {
     changes: u32,
     /// Whether this pad is a PlayStation controller (DualSense / DualShock 4).
     is_playstation: bool,
+}
+
+/// Fork: the title's trigger levels (`SetRumble`'s third and fourth level),
+/// left in the high word and right in the low, for the pads SDL drives: an
+/// Xbox pad's impulse triggers (`SDL_RumbleGamepadTriggers`). The thread
+/// sends a change at its next tick and holds a level as it holds the
+/// motors' ([`RUMBLE_HOLD_MS`], [`RUMBLE_RESEND`]); 0 stops.
+static TRIGGER_LEVELS: AtomicU32 = AtomicU32::new(0);
+
+/// The title asked for these trigger levels (0 to 1 each).
+pub(super) fn set_trigger_levels(left: f32, right: f32) {
+    let speed = |level: f32| u32::from((level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16);
+    let packed = (speed(left) << 16) | speed(right);
+    TRIGGER_LEVELS.store(packed, Ordering::Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if packed != 0 && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(left = f64::from(left), right = f64::from(right), "host pads (fork): the title asked for trigger rumble (said once)");
+    }
+}
+
+/// Feedback was muted: the triggers stop at the thread's next tick.
+pub(super) fn clear_trigger_levels() {
+    TRIGGER_LEVELS.store(0, Ordering::Relaxed);
 }
 
 /// Between the thread and the source.
@@ -378,6 +403,9 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
+    /// Fork: the trigger levels being held ([`TRIGGER_LEVELS`]'s packing),
+    /// and when they were last sent.
+    triggers: Option<(u32, Instant)>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -450,6 +478,9 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// Fork: SDL refused a trigger rumble, and one was sent (each said once).
+    trigger_refused: bool,
+    trigger_sent: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -469,6 +500,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        trigger_refused: false,
+        trigger_sent: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -490,6 +523,7 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.triggers();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -541,6 +575,7 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                triggers: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -618,6 +653,48 @@ impl Thread<'_> {
                 );
             }
             pad.rumble = (!stop).then(|| (request, Instant::now()));
+        }
+    }
+
+    /// Fork: sends the trigger levels the title asked for to every open pad
+    /// when they change, and again those held; 0, 0 stops. A pad without
+    /// trigger motors refuses (said once) and stays as it was.
+    fn triggers(&mut self) {
+        let wanted = TRIGGER_LEVELS.load(Ordering::Relaxed);
+        for (slot, pad) in self.pads.iter_mut().enumerate() {
+            let Some(pad) = pad else {
+                continue;
+            };
+            let send = match pad.triggers {
+                Some((held, sent)) => held != wanted || sent.elapsed() >= RUMBLE_RESEND,
+                None => wanted != 0,
+            };
+            if !send {
+                continue;
+            }
+            let stop = wanted == 0;
+            // SAFETY: an open gamepad.
+            let sent = unsafe {
+                (self.api.rumble_gamepad_triggers)(
+                    pad.gamepad,
+                    (wanted >> 16) as u16,
+                    wanted as u16,
+                    if stop { 0 } else { RUMBLE_HOLD_MS },
+                )
+            };
+            if !sent && !self.trigger_refused {
+                self.trigger_refused = true;
+                tracing::warn!(
+                    slot,
+                    "host pads (fork): SDL refused a trigger rumble, the triggers stay still: {}",
+                    self.api.error()
+                );
+            }
+            if sent && !stop && !self.trigger_sent {
+                self.trigger_sent = true;
+                tracing::info!(slot, name = %pad.name, "host pads (fork): trigger rumble sent to the pad (said once)");
+            }
+            pad.triggers = (!stop).then(|| (wanted, Instant::now()));
         }
     }
 
