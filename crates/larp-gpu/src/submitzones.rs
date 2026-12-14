@@ -182,17 +182,35 @@ pub(crate) fn to(place: Place) {
     STAGE.with(|s| *s.borrow_mut() = Some(next));
 }
 
-/// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+/// A wait or host call, a zone until it goes. Fork: with the stages timed
+/// ([`times`]) its time is also kept apart from the stage's own work.
+pub(crate) fn within(kind: Kind) -> Within {
     use larp_tracy::location as at;
+    let timed = times::within_begin(&kind);
     if !larp_tracy::connected() {
-        return Zone::off();
+        return Within { _zone: Zone::off(), timed };
     }
-    Zone::at(match kind {
+    let zone = Zone::at(match kind {
         Kind::Landings => at!("wait: landings or the card"),
         Kind::Lock => at!("wait: the submission lock"),
         Kind::Host => at!("host call"),
-    })
+    });
+    Within { _zone: zone, timed }
+}
+
+/// The guard of [`within`].
+#[must_use]
+pub(crate) struct Within {
+    _zone: Zone,
+    timed: Option<(std::time::Instant, usize)>,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        if let Some((since, column)) = self.timed.take() {
+            times::within_end(since, column);
+        }
+    }
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).
@@ -205,7 +223,7 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 /// and said with the frame-rate line (`LARP_SUBMIT_TIMES=1`; off otherwise,
 /// at the cost of one load a stage). A place entered inside a stage counts
 /// with that stage.
-pub(crate) use times::report;
+pub(crate) use times::{frame_take, report};
 
 mod times {
     use super::Place;
@@ -221,6 +239,11 @@ mod times {
     ];
     static NS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    /// Since the last present, by stage: all of its time, the waits inside
+    /// it (landings, the card, the lock) and the host calls inside it.
+    static FRAME: [[AtomicU64; 3]; 26] = [const { [const { AtomicU64::new(0) }; 3] }; 26];
+    /// The same since the last line, for the sums.
+    static INSIDE: [[AtomicU64; 2]; 26] = [const { [const { AtomicU64::new(0) }; 2] }; 26];
 
     thread_local! {
         /// The stage this thread's submission is in, and since when.
@@ -234,8 +257,54 @@ mod times {
 
     fn close(now: Instant) {
         if let Some((since, stage)) = AT.get() {
-            NS[stage].fetch_add((now - since).as_nanos() as u64, Relaxed);
+            let ns = (now - since).as_nanos() as u64;
+            NS[stage].fetch_add(ns, Relaxed);
+            FRAME[stage][0].fetch_add(ns, Relaxed);
         }
+    }
+
+    /// A wait or host call begins inside a timed stage: since when, and its
+    /// column (1: a wait, 2: a host call).
+    pub(super) fn within_begin(kind: &super::Kind) -> Option<(Instant, usize)> {
+        if !on() || AT.get().is_none() {
+            return None;
+        }
+        let column = if matches!(kind, super::Kind::Host) { 2 } else { 1 };
+        Some((Instant::now(), column))
+    }
+
+    pub(super) fn within_end(since: Instant, column: usize) {
+        if let Some((_, stage)) = AT.get() {
+            let ns = since.elapsed().as_nanos() as u64;
+            FRAME[stage][column].fetch_add(ns, Relaxed);
+            INSIDE[stage][column - 1].fetch_add(ns, Relaxed);
+        }
+    }
+
+    /// At a present: the stages of the frame that ends, as text for the
+    /// hitch line (the longest first: all, of it waits, of it host calls,
+    /// in ms), and the counts begin again. `None` with the timing off.
+    pub(crate) fn frame_take(say: bool) -> Option<String> {
+        if !on() {
+            return None;
+        }
+        let mut stages: Vec<(f64, f64, f64, &str)> = Vec::new();
+        for (cells, name) in FRAME.iter().zip(NAMES) {
+            let [all, wait, host] = [0, 1, 2].map(|i| cells[i].swap(0, Relaxed) as f64 / 1e6);
+            if say && all >= 0.5 {
+                stages.push((all, wait, host, name));
+            }
+        }
+        if !say {
+            return None;
+        }
+        stages.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let text: Vec<String> = stages
+            .iter()
+            .take(8)
+            .map(|(all, wait, host, name)| format!("{name} {all:.1} (wait {wait:.1}, host {host:.1})"))
+            .collect();
+        Some(text.join(", "))
     }
 
     /// A submission begins (its first stage is the lock); whether it is timed.
@@ -268,17 +337,25 @@ mod times {
             return;
         }
         let submissions = SUBMISSIONS.swap(0, Relaxed) as f64 / frames;
-        let mut stages: Vec<(f64, &str)> = NS
+        let mut stages: Vec<(f64, f64, f64, &str)> = NS
             .iter()
+            .zip(INSIDE.iter())
             .zip(NAMES)
-            .map(|(ns, name)| (ns.swap(0, Relaxed) as f64 / 1e6 / frames, name))
-            .filter(|(ms, _)| *ms >= 0.05)
+            .map(|((ns, inside), name)| {
+                let [wait, host] = [0, 1].map(|i| inside[i].swap(0, Relaxed) as f64 / 1e6 / frames);
+                (ns.swap(0, Relaxed) as f64 / 1e6 / frames, wait, host, name)
+            })
+            .filter(|s| s.0 >= 0.05)
             .collect();
         stages.sort_by(|a, b| b.0.total_cmp(&a.0));
         let total: f64 = stages.iter().map(|s| s.0).sum();
-        let text: Vec<String> = stages.iter().map(|(ms, name)| format!("{name} {ms:.2}")).collect();
+        let waits: f64 = stages.iter().map(|s| s.1).sum();
+        let text: Vec<String> = stages
+            .iter()
+            .map(|(ms, wait, host, name)| format!("{name} {ms:.2} (wait {wait:.2}, host {host:.2})"))
+            .collect();
         tracing::info!(
-            "submission stages (fork), ms a frame: total {total:.2} over {submissions:.1} submissions: {}",
+            "submission stages (fork), ms a frame: total {total:.2} of it waits {waits:.2}, over {submissions:.1} submissions: {}",
             text.join(", ")
         );
     }

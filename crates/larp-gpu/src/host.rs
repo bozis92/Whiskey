@@ -15710,7 +15710,13 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            let hitch = thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active();
+            // Fork: the frame's submission stages (`LARP_SUBMIT_TIMES=1`),
+            // said with a hitch and begun again at every present.
+            if let Some(stages) = crate::submitzones::frame_take(hitch) {
+                tracing::warn!(dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3), "hitch stages (fork), ms: {stages}");
+            }
+            if hitch {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
