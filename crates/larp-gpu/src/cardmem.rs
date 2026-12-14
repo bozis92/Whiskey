@@ -684,7 +684,19 @@ fn upscaler_on() -> bool {
 /// A copy can still spill earlier because [`may_place`] also counts the
 /// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    compaction_threshold_for(f, upscaler_on())
+    // Fork: on a card whose steady use sits above the copy placement cap
+    // (80% of the budget: a 16 GB card at 4K holds 12 to 13 GB of a 13.2 to
+    // 13.9 GB budget) the earlier start has the heaps compacted all the
+    // time, some 650 textures moved a minute and the submitting thread's
+    // preparation up with it, where no copy spills (copies_card_mb=0). As in
+    // 0.7.0, start within 256 MiB of the target; `LARP_COMPACT_AT_CAP=1`
+    // asks for 0.7.1's start at the cap.
+    static AT_CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *AT_CAP.get_or_init(|| std::env::var("LARP_COMPACT_AT_CAP").is_ok_and(|v| v.trim() == "1")) {
+        compaction_threshold_for(f, upscaler_on())
+    } else {
+        f.target().saturating_sub(256 << 20)
+    }
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
