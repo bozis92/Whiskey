@@ -328,9 +328,74 @@ const WEAPON_PULSE: Duration = Duration::from_millis(70);
 /// sent at once): each is a write to the pad on the thread that reads it.
 const TRIGGER_MIN_GAP: Duration = Duration::from_millis(15);
 
+/// How the title's resistance effects are felt, and how strong
+/// (`LARP_XBOX_TRIGGER_FEEDBACK`: `bump`, the default, a kick as the trigger
+/// meets more resistance; `hold`, a rumble while it is held against some;
+/// `both`; `off`. `LARP_XBOX_TRIGGER_GAIN`: a percentage on the resistance's
+/// own strength, 250 unless set, 50 to 800). `test`: the first full pull of a
+/// trigger buzzes it (`LARP_XBOX_TRIGGER_TEST=0` turns that off).
+struct FxConfig {
+    bump: bool,
+    hold: bool,
+    gain: u32,
+    test: bool,
+}
+
+fn fx_config() -> &'static FxConfig {
+    static CONFIG: std::sync::OnceLock<FxConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let word = std::env::var("LARP_XBOX_TRIGGER_FEEDBACK").unwrap_or_default();
+        let word = word.trim().to_ascii_lowercase();
+        let (bump, hold) = match word.as_str() {
+            "off" | "0" => (false, false),
+            "hold" => (false, true),
+            "both" => (true, true),
+            _ => (true, false),
+        };
+        let gain = std::env::var("LARP_XBOX_TRIGGER_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(250)
+            .clamp(50, 800);
+        let test = !std::env::var("LARP_XBOX_TRIGGER_TEST").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(
+            bump,
+            hold,
+            gain,
+            test,
+            "host pads (fork): resistance effects as trigger rumble (LARP_XBOX_TRIGGER_FEEDBACK, LARP_XBOX_TRIGGER_GAIN, LARP_XBOX_TRIGGER_TEST)"
+        );
+        FxConfig { bump, hold, gain, test }
+    })
+}
+
+/// The resistance (0 to 8) `effect` puts on a trigger in `zone`.
+fn resistance(effect: PadEffect, zone: u8) -> u8 {
+    match effect {
+        PadEffect::Feedback { position, strength } => {
+            if zone >= position.min(9) { strength.min(8) } else { 0 }
+        }
+        PadEffect::MultiFeedback(strengths) => strengths[usize::from(zone.min(9))].min(8),
+        PadEffect::Slope { start, end, start_strength, end_strength } => {
+            let (start, end) = (start.min(9), end.min(9));
+            if zone < start {
+                0
+            } else if zone >= end || end <= start {
+                end_strength.min(8)
+            } else {
+                let (from, to) = (i32::from(start_strength), i32::from(end_strength));
+                (from + (to - from) * i32::from(zone - start) / i32::from(end - start)).clamp(0, 8) as u8
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// What a pad's trigger keeps between ticks for [`effect_level`].
 #[derive(Clone, Copy, Default)]
 struct Pulse {
+    /// The resistance the trigger met at the last tick (0 while released).
+    resist: u8,
     /// The zone (0 to 9) the trigger was in at the last tick.
     zone: u8,
     /// A kick being played: until when, and how strong.
@@ -366,6 +431,17 @@ fn effect_level(effect: PadEffect, axis: i16, pulse: &mut Pulse, now: Instant) -
         | PadEffect::MultiFeedback(_)
         | PadEffect::Slope { .. } => 0,
     };
+    // Resistance: a kick as it rises under the finger, and with `hold` a
+    // rumble while the trigger is held against it.
+    let config = fx_config();
+    let met = if pressed { resistance(effect, zone) } else { 0 };
+    let boosted = |v: u8| (u32::from(scale(v)) * config.gain / 100).min(u32::from(u16::MAX)) as u16;
+    if config.bump && met > pulse.resist {
+        pulse.until = Some(now + WEAPON_PULSE);
+        pulse.strength = boosted(met);
+    }
+    let level = if config.hold && met > 0 { level.max(boosted(met) / 3) } else { level };
+    pulse.resist = met;
     pulse.zone = zone;
     let kick = match pulse.until {
         Some(until) if now < until => pulse.strength,
@@ -500,6 +576,8 @@ struct Pad {
     triggers: Option<(u32, Instant)>,
     /// Fork: each trigger's state for the title's effects, left then right.
     trigger_fx: [Pulse; 2],
+    /// Fork: the test buzz being played, until when.
+    trigger_test: Option<Instant>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -575,6 +653,8 @@ struct Thread<'a> {
     /// Fork: SDL refused a trigger rumble, and one was sent (each said once).
     trigger_refused: bool,
     trigger_sent: bool,
+    /// Fork: the test buzz was started (or is off).
+    trigger_tested: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -596,6 +676,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         rumble_refused: false,
         trigger_refused: false,
         trigger_sent: false,
+        trigger_tested: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -671,6 +752,7 @@ impl Thread<'_> {
                 rumble: None,
                 triggers: None,
                 trigger_fx: [Pulse::default(); 2],
+                trigger_test: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -775,6 +857,17 @@ impl Thread<'_> {
             for side in 0..2 {
                 let level = effect_level(effects[side], pad.raw.axes[4 + side], &mut pad.trigger_fx[side], now);
                 levels[side] = levels[side].max(level);
+            }
+            // The test: the first full pull of either trigger buzzes both.
+            if !self.trigger_tested && fx_config().test && pad.raw.axes[4].max(pad.raw.axes[5]) > 30000 {
+                self.trigger_tested = true;
+                pad.trigger_test = Some(now + Duration::from_millis(350));
+                tracing::info!(slot, "host pads (fork): trigger test buzz started (first full pull)");
+            }
+            match pad.trigger_test {
+                Some(until) if now < until => levels = [levels[0].max(45000), levels[1].max(45000)],
+                Some(_) => pad.trigger_test = None,
+                None => {}
             }
             let wanted = (u32::from(levels[0]) << 16) | u32::from(levels[1]);
             let send = match pad.triggers {
