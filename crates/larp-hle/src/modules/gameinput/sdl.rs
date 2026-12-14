@@ -650,8 +650,12 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
-    /// Fork: SDL refused a trigger rumble, and one was sent (each said once).
-    trigger_refused: bool,
+    /// Fork: SDL refused a trigger rumble: not asked again before this time
+    /// (a pad SDL has not matched to its Windows.Gaming.Input twin yet
+    /// refuses until a button is pressed), and how often that was said.
+    trigger_retry: Option<Instant>,
+    trigger_refusals: u32,
+    /// Fork: a trigger rumble was sent (said once).
     trigger_sent: bool,
     /// Fork: the test buzz was started (or is off).
     trigger_tested: bool,
@@ -674,7 +678,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
-        trigger_refused: false,
+        trigger_retry: None,
+        trigger_refusals: 0,
         trigger_sent: false,
         trigger_tested: false,
     };
@@ -836,10 +841,11 @@ impl Thread<'_> {
     /// Fork: sends each open pad its trigger rumble when it changes, and
     /// again what is held; 0, 0 stops. A trigger's level is the greater of
     /// the title's own (`SetRumble`) and what its PS5 effect comes to with the
-    /// trigger where it is ([`effect_level`]). A pad without trigger motors
-    /// refuses (said once) and is not asked again.
+    /// trigger where it is ([`effect_level`]). After a refusal SDL is not
+    /// asked again for two seconds (the first five refusals are said).
     fn triggers(&mut self) {
-        if self.trigger_refused {
+        let now = Instant::now();
+        if self.trigger_retry.is_some_and(|at| now < at) {
             return;
         }
         let asked = TRIGGER_LEVELS.load(Ordering::Relaxed);
@@ -848,7 +854,6 @@ impl Thread<'_> {
         } else {
             [PadEffect::Off; 2]
         };
-        let now = Instant::now();
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -889,15 +894,22 @@ impl Thread<'_> {
                 )
             };
             if !sent {
-                self.trigger_refused = true;
-                tracing::warn!(
-                    slot,
-                    name = %pad.name,
-                    "host pads (fork): SDL refused a trigger rumble, the triggers stay still: {}",
-                    self.api.error()
-                );
+                self.trigger_retry = Some(now + Duration::from_secs(2));
+                // The test buzz is armed again: it was not felt.
+                pad.trigger_test = None;
+                self.trigger_tested = false;
+                if self.trigger_refusals < 5 {
+                    self.trigger_refusals += 1;
+                    tracing::warn!(
+                        slot,
+                        name = %pad.name,
+                        "host pads (fork): SDL refused a trigger rumble (asked again in 2 s): {}",
+                        self.api.error()
+                    );
+                }
                 return;
             }
+            self.trigger_retry = None;
             if !stop && !self.trigger_sent {
                 self.trigger_sent = true;
                 tracing::info!(slot, name = %pad.name, left = levels[0], right = levels[1], "host pads (fork): trigger rumble sent to the pad (said once)");
