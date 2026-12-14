@@ -332,7 +332,7 @@ const TRIGGER_MIN_GAP: Duration = Duration::from_millis(15);
 /// (`LARP_XBOX_TRIGGER_FEEDBACK`: `bump`, the default, a kick as the trigger
 /// meets more resistance; `hold`, a rumble while it is held against some;
 /// `both`; `off`. `LARP_XBOX_TRIGGER_GAIN`: a percentage on the resistance's
-/// own strength, 250 unless set, 50 to 800). `test`: the first full pull of a
+/// own strength, 150 unless set, 50 to 800). `test`: the first full pull of a
 /// trigger buzzes it (`LARP_XBOX_TRIGGER_TEST=0` turns that off).
 struct FxConfig {
     bump: bool,
@@ -355,7 +355,7 @@ fn fx_config() -> &'static FxConfig {
         let gain = std::env::var("LARP_XBOX_TRIGGER_GAIN")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(250)
+            .unwrap_or(150)
             .clamp(50, 800);
         let test = !std::env::var("LARP_XBOX_TRIGGER_TEST").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
         tracing::info!(
