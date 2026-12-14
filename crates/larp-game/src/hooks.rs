@@ -468,6 +468,98 @@ pub struct RainHeightRange {
     pub range_at: usize,
 }
 
+/// Bytes the layer compares before it relies on them: where, and what.
+#[derive(Debug, Clone, Copy)]
+pub struct Code {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// Rain from the weather calendar (`larp_hle::rainsky`): the
+/// calendar's rain types draw a dry type's sky, so the rain map stays
+/// almost empty.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherRain {
+    /// The frame's call of the weather update (in `+0xb0c990`): the
+    /// rain sky's step runs just before it.
+    pub update_call: CallSite,
+    /// The weather update's first instructions: the outer gate, then
+    /// the freeze flag.
+    pub update: Code,
+    /// The script mutex every weather native takes, and its lock and
+    /// unlock (`fn(mutex)`). Recursive: its lock word (`u64` at +0) has the
+    /// owner's thread id in its high half, `u32::MAX` while free; the
+    /// recursion count is at +0x10.
+    pub script_mutex: usize,
+    pub script_lock: Code,
+    pub script_unlock: Code,
+    /// An instruction of the title that names the script mutex (the
+    /// weather type native's `lea rdi, [mutex]`), and one that reads the
+    /// types' table pointer (the frame's `mov rcx, [types]`): compared
+    /// before anything is placed.
+    pub script_mutex_use: RipUse,
+    /// Right after `script_mutex_use`: `mov rcx, rdi; call` the lock.
+    pub script_mutex_call: Code,
+    pub types_use: RipUse,
+    pub manager: WeatherManager,
+    pub coverage: RainCoverage,
+}
+
+/// A rip-relative instruction: where it is, its bytes before the 32-bit
+/// displacement (which ends it).
+#[derive(Debug, Clone, Copy)]
+pub struct RipUse {
+    pub rva: usize,
+    pub opcode: &'static [u8],
+}
+
+/// The weather manager's globals the rain sky reads (image offsets).
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherManager {
+    /// u32 counts: types, sky presets, type infos.
+    pub type_count: usize,
+    pub preset_count: usize,
+    pub info_count: usize,
+    /// Pointers: the sky presets' table; the types' table (0x38 bytes a
+    /// type: name hash at +0, sky preset at +0x28, info at +0x30).
+    pub presets: usize,
+    pub types: usize,
+    /// The types shown: the blend's two (u32), the transition's target,
+    /// the pin and the script's pair (i32, -1 for none).
+    pub prev: usize,
+    pub next: usize,
+    pub transition_target: usize,
+    pub pinned: usize,
+    pub script_from: usize,
+    pub script_to: usize,
+}
+
+/// The rain map's coverage `K`: the float at +0x82C of the 3424-byte
+/// constant block of the weather's density pass, which compute
+/// `6336cb3769fc53d7` reads (`larp_hle::rainsky` `linear`).
+#[derive(Debug, Clone, Copy)]
+pub struct RainCoverage {
+    /// The function that stores `K` in the block and sends the block.
+    pub owner: Code,
+    /// `K`'s store: `lea rax, [fallback]; cmove rcx, rax; mov rax,
+    /// [r15+0x30450]; vmovss xmm0, [rcx]; vmovss [block+0x82c], xmm0`.
+    pub store: Code,
+    /// The block's send: `lea r8, [rbp+0xf90]` through the call of the
+    /// upload. It fills the source descriptor at `r8` (`[r8] = 1`, CPU
+    /// memory; `[r8+8] = block`; `[r8+0x10] = 0xd60`).
+    pub send: Code,
+    /// That call (the last five bytes of `send`), which the layer
+    /// redirects to run first.
+    pub upload_call: CallSite,
+    /// The upload's thunk (`add rcx, 0x12780; jmp copy`) and the copy's
+    /// entry through `mov rbx, r8; mov rdi, rdx`.
+    pub upload: Code,
+    pub copy: Code,
+    /// The CPU block, and the buffer object right after it.
+    pub block: usize,
+    pub block_object: usize,
+}
+
 /// Title functions the copy-back replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackCalls {
@@ -1245,6 +1337,8 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    /// Fork: rain from the weather calendar (larpcity/larp PR #5618, draft).
+    pub weather_rain: Option<WeatherRain>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
@@ -1970,6 +2064,72 @@ const HOOKS: &[Hooks] = &[Hooks {
             CallSite { rva: 0x359_DF10, bytes: [0xE8, 0x1B, 0xB5, 0xC0, 0xFD] },
         ],
         range_at: 0xF50,
+    }),
+    weather_rain: Some(WeatherRain {
+        update_call: CallSite { rva: 0xB0_C9BD, bytes: [0xE8, 0x8E, 0x45, 0x86, 0x01] },
+        // push rsi; sub rsp, 50h; cmp [gate], 0; jne out.
+        update: Code {
+            rva: 0x237_0F50,
+            bytes: &[0x56, 0x48, 0x83, 0xEC, 0x50, 0x83, 0x3D, 0xB4, 0xA1, 0x1A, 0x05, 0x00, 0x0F, 0x85, 0x2D, 0x01, 0x00, 0x00],
+        },
+        script_mutex: 0xAAD_44E0,
+        script_lock: Code { rva: 0x4B40, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C] },
+        script_unlock: Code { rva: 0x4D9_DAB0, bytes: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A] },
+        // lea rdi, [mutex] in the weather type native; mov rcx, [types] after the update's call.
+        script_mutex_use: RipUse { rva: 0x3E9_20DF, opcode: &[0x48, 0x8D, 0x3D] },
+        script_mutex_call: Code { rva: 0x3E9_20E6, bytes: &[0x48, 0x89, 0xF9, 0xE8, 0x52, 0x2A, 0x17, 0xFC] },
+        types_use: RipUse { rva: 0xB0_C9EC, opcode: &[0x48, 0x8B, 0x0D] },
+        manager: WeatherManager {
+            type_count: 0xAB4_5E80,
+            preset_count: 0xAB4_5E84,
+            info_count: 0xAB4_5E88,
+            presets: 0xAB4_5E98,
+            types: 0xAB4_5EB8,
+            prev: 0xAB4_6190,
+            next: 0xAB4_6194,
+            transition_target: 0xAB4_61B0,
+            pinned: 0xAB4_61CC,
+            script_from: 0xAB4_61E8,
+            script_to: 0xAB4_61EC,
+        },
+        coverage: RainCoverage {
+            owner: Code {
+                rva: 0x545_BFA0,
+                bytes: &[
+                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0xB8, 0x18, 0x11, 0x00, 0x00, 0xE8, 0x8A, 0xB1, 0x1E,
+                    0x00, 0x48, 0x29, 0xC4,
+                ],
+            },
+            store: Code {
+                rva: 0x545_D62F,
+                bytes: &[
+                    0x48, 0x8D, 0x05, 0xDA, 0xBE, 0x6E, 0x05, 0x48, 0x0F, 0x44, 0xC8, 0x49, 0x8B, 0x87, 0x50, 0x04, 0x03, 0x00, 0xC5, 0xFA, 0x10,
+                    0x01, 0xC5, 0xFA, 0x11, 0x05, 0x4F, 0x52, 0x03, 0x03,
+                ],
+            },
+            send: Code {
+                rva: 0x545_F608,
+                bytes: &[
+                    0x4C, 0x8D, 0x85, 0x90, 0x0F, 0x00, 0x00, 0x48, 0x8D, 0x05, 0x5A, 0x2A, 0x03, 0x03, 0xC5, 0xC8, 0x57, 0xF6, 0x48, 0x8D, 0x95,
+                    0xE0, 0x0D, 0x00, 0x00, 0x4C, 0x8D, 0x0D, 0xA8, 0x37, 0x03, 0x03, 0xC6, 0x81, 0xA4, 0x21, 0x01, 0x00, 0x01, 0x41, 0xC7, 0x00,
+                    0x01, 0x00, 0x00, 0x00, 0x49, 0x89, 0x40, 0x08, 0x31, 0xC0, 0x49, 0xC7, 0x40, 0x10, 0x60, 0x0D, 0x00, 0x00, 0xC7, 0x02, 0x00,
+                    0x00, 0x00, 0x00, 0x4C, 0x89, 0x4A, 0x08, 0x48, 0x89, 0x42, 0x10, 0xC5, 0xF8, 0x11, 0x72, 0x20, 0xC5, 0xF8, 0x11, 0x72, 0x2C,
+                    0x49, 0x89, 0x40, 0x18, 0x48, 0xC7, 0x42, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x8F, 0xDD, 0xE7, 0xFF,
+                ],
+            },
+            upload_call: CallSite { rva: 0x545_F66C, bytes: [0xE8, 0x8F, 0xDD, 0xE7, 0xFF] },
+            upload: Code { rva: 0x52D_D400, bytes: &[0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x04, 0x6E, 0x21, 0xFB] },
+            copy: Code {
+                rva: 0x4F_4210,
+                bytes: &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x88, 0x01, 0x00, 0x00, 0xC5, 0xF9,
+                    0x7F, 0xBC, 0x24, 0x70, 0x01, 0x00, 0x00, 0xC5, 0xF9, 0x7F, 0xB4, 0x24, 0x60, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x41, 0x48, 0x4C,
+                    0x89, 0xC3, 0x48, 0x89, 0xD7,
+                ],
+            },
+            block: 0x849_2070,
+            block_object: 0x849_2DD0,
+        },
     }),
     speech: Some(Speech {
         // push r15, r14, r13 / push r15, r14, r12 / push r14, rsi, rdi, rbp, rbx.

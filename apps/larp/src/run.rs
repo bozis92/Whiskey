@@ -315,6 +315,13 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // Fork: rain from the weather calendar (larpcity/larp PR #5618, opt-in
+    // LARP_WEATHER_RAIN_SKY / LARP_WEATHER_RAIN_LINEAR). Before the weather fix:
+    // the rain sky compares the weather update's first bytes, which the fix
+    // replaces with its hook.
+    // SAFETY: the mapped title image of this hash and size; no title thread runs
+    // yet, and nothing has hooked the weather update.
+    unsafe { larp_hle::rainsky::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
