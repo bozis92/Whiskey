@@ -129,30 +129,36 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Fork: a submission whose stages are timed ([`times`]).
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = times::begin();
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            times::end();
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +173,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    times::to(place);
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +199,87 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+/// Fork: the time of a submission by stage, summed on the submitting thread
+/// and said with the frame-rate line (`LARP_SUBMIT_TIMES=1`; off otherwise,
+/// at the cost of one load a stage). A place entered inside a stage counts
+/// with that stage.
+pub(crate) use times::report;
+
+mod times {
+    use super::Place;
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    const NAMES: [&str; 26] = [
+        "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
+        "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync", "queue",
+        "join", "most", "land", "release", "present", "signal", "wait", "frame_wait",
+    ];
+    static NS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// The stage this thread's submission is in, and since when.
+        static AT: Cell<Option<(Instant, usize)>> = const { Cell::new(None) };
+    }
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_SUBMIT_TIMES").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+    }
+
+    fn close(now: Instant) {
+        if let Some((since, stage)) = AT.get() {
+            NS[stage].fetch_add((now - since).as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// A submission begins (its first stage is the lock); whether it is timed.
+    pub(super) fn begin() -> bool {
+        if !on() {
+            return false;
+        }
+        AT.set(Some((Instant::now(), Place::Lock as usize)));
+        true
+    }
+
+    pub(super) fn to(place: Place) {
+        if !on() || AT.get().is_none() {
+            return;
+        }
+        let now = Instant::now();
+        close(now);
+        AT.set(Some((now, (place as usize).min(NAMES.len() - 1))));
+    }
+
+    pub(super) fn end() {
+        close(Instant::now());
+        AT.set(None);
+        SUBMISSIONS.fetch_add(1, Relaxed);
+    }
+
+    /// The stages' time a frame since the last line, the longest first.
+    pub(crate) fn report(frames: f64) {
+        if !on() || frames <= 0.0 {
+            return;
+        }
+        let submissions = SUBMISSIONS.swap(0, Relaxed) as f64 / frames;
+        let mut stages: Vec<(f64, &str)> = NS
+            .iter()
+            .zip(NAMES)
+            .map(|(ns, name)| (ns.swap(0, Relaxed) as f64 / 1e6 / frames, name))
+            .filter(|(ms, _)| *ms >= 0.05)
+            .collect();
+        stages.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let total: f64 = stages.iter().map(|s| s.0).sum();
+        let text: Vec<String> = stages.iter().map(|(ms, name)| format!("{name} {ms:.2}")).collect();
+        tracing::info!(
+            "submission stages (fork), ms a frame: total {total:.2} over {submissions:.1} submissions: {}",
+            text.join(", ")
+        );
+    }
 }
