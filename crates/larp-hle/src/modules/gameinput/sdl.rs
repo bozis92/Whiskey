@@ -315,9 +315,15 @@ pub(super) fn set_trigger_effect(side: usize, effect: PadEffect) {
     let mut effects = lock(&TRIGGER_EFFECTS);
     if side < 2 && effects[side] != effect {
         effects[side] = effect;
-        static SAID: AtomicU32 = AtomicU32::new(0);
-        if effect != PadEffect::Off && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
-            tracing::info!(side, ?effect, "host pads (fork): the title set a trigger effect (the first sixteen said)");
+        // Each distinct effect is said once (64 at most): what a weapon or
+        // a vehicle asks for is read from the log.
+        static SEEN: Mutex<Vec<(usize, PadEffect)>> = Mutex::new(Vec::new());
+        if effect != PadEffect::Off {
+            let mut seen = lock(&SEEN);
+            if seen.len() < 64 && !seen.contains(&(side, effect)) {
+                seen.push((side, effect));
+                tracing::info!(side, ?effect, "host pads (fork): the title set a trigger effect (each distinct one said once)");
+            }
         }
     }
 }
