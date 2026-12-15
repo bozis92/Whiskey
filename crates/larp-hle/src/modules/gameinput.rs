@@ -544,6 +544,8 @@ fn menu_back_sources_remain_distinct() {
 /// While the settings menu takes the input the title gets a pad at rest and no keys.
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads) -> (PadState, Vec<KeyState>) {
     let held = menu_held(&pad, &keys, back.held);
+    // Fork: L3 + R3 held in the title's pause menu leaves the game.
+    crate::pausequit::poll(pad.buttons, LEFT_STICK | RIGHT_STICK);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);

@@ -889,6 +889,25 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
 ///
 /// # Safety
 /// `base` is the title's image of [`BUILD`].
+/// Fork: whether the title's pause menu shows (its pause flags, or the pause
+/// menu's HUD component), for `crate::pausequit`. Does not need the look hook.
+///
+/// # Safety
+/// `base` is the mapped image of [`BUILD`].
+pub(crate) unsafe fn pause_menu_at(base: usize) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe {
+        let byte = |rva: usize| *((base + rva) as *const u8);
+        if byte(USER_PAUSE) != 0 || byte(MENU_PAUSE) != 0 {
+            return true;
+        }
+        match hud_table(base) {
+            Some((entries, count)) => hud_comp_visible(base, entries, count, HUD_PAUSE_MENU),
+            None => false,
+        }
+    }
+}
+
 unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     // SAFETY: the image's data (the caller), pointers checked.
     unsafe {
