@@ -38,7 +38,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -349,6 +349,64 @@ pub(crate) fn buffers() -> u32 {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .map(|n| n.clamp(2, 8))
             .unwrap_or(2)
+    })
+}
+
+/// Fork: Dynamic Multi Frame Generation (`DLSSGMode::eDynamic`, SDK 2.14,
+/// driver 595.41 or newer) asked for with `LARP_DLSSG_DYNAMIC=1`: Streamline
+/// chooses how many frames it generates to each of the title's so that what
+/// reaches the screen stays at the screen's refresh rate (or at
+/// `LARP_DLSSG_TARGET_FPS`), whatever the title's own rate.
+pub(crate) fn dlssg_dynamic_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        std::env::var("LARP_DLSSG_DYNAMIC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+/// `LARP_DLSSG_TARGET_FPS` (30 to 1000): the rate dynamic generation aims
+/// for; 0.0 (unset) is the screen's refresh rate. Streamline ignores it
+/// while presents ask for VSync (it then aims just under the refresh rate).
+fn dlssg_dynamic_target() -> f32 {
+    static TARGET: OnceLock<f32> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("LARP_DLSSG_TARGET_FPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|fps| (30.0..=1000.0).contains(fps))
+            .unwrap_or(0.0)
+    })
+}
+
+/// What `slDLSSGGetState` said of dynamic generation: 0 not asked yet,
+/// 1 unsupported, 2 supported.
+static DYNAMIC_SUPPORTED: AtomicU32 = AtomicU32::new(0);
+/// `slDLSSGSetOptions` refused the dynamic mode: the fixed count is used
+/// for the rest of the run.
+static DYNAMIC_REFUSED: AtomicBool = AtomicBool::new(false);
+/// The options last given were the dynamic mode's.
+static DYNAMIC_ON: AtomicBool = AtomicBool::new(false);
+
+/// Dynamic generation is what DLSS-G runs as now: the count of frames it
+/// shows to each of the title's then varies (one included).
+pub(crate) fn dlssg_dynamic_active() -> bool {
+    DYNAMIC_ON.load(Relaxed)
+}
+
+/// Fork: `LARP_REFLEX_FRAME_LIMIT` (frames a second, 10 to 1000) as
+/// `sl::ReflexOptions::frameLimitUs`: the driver's own frame rate limiter,
+/// which the SDK names as the one to use with DLSS-G (and the one dynamic
+/// generation is made for). 0: none.
+fn reflex_frame_limit_us() -> u32 {
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_REFLEX_FRAME_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|fps| (10.0..=1000.0).contains(fps))
+            .map_or(0, |fps| (1_000_000.0 / fps).round() as u32)
     })
 }
 
@@ -870,13 +928,23 @@ pub(crate) fn reflex_mode(mode: u32) -> bool {
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us: reflex_frame_limit_us(),
         use_markers_to_optimize: true,
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.reflex_set_options)(&options) };
+    if options.frame_limit_us != 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                frame_limit_us = options.frame_limit_us,
+                result,
+                "Reflex (fork): the driver's frame rate limiter is set (LARP_REFLEX_FRAME_LIMIT)"
+            );
+        }
+    }
     said("slReflexSetOptions", result);
     result == 0
 }
@@ -1010,7 +1078,11 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
+    let mut dynamic = on
+        && dlssg_dynamic_wanted()
+        && DYNAMIC_SUPPORTED.load(Relaxed) == 2
+        && !DYNAMIC_REFUSED.load(Relaxed);
+    let key = 1 + u32::from(on) * 8 + effective + u32::from(dynamic) * 64;
     if GIVEN.load(Relaxed) == key {
         return Some(effective);
     }
@@ -1019,7 +1091,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     loop {
         let options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
-            mode: u32::from(on),
+            // `DLSSGMode`: 0 off, 1 on (fixed count), 3 dynamic (the count is ignored).
+            mode: if dynamic { 3 } else { u32::from(on) },
             num_frames_to_generate: try_count,
             flags: RETAIN_RESOURCES_WHEN_OFF,
             dynamic_res_width: 0,
@@ -1038,7 +1111,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             reserved15: 2,
             queue_parallelism_mode: 0,
             enable_user_interface_recomposition: 0,
-            dynamic_target_frame_rate: 0.0,
+            dynamic_target_frame_rate: if dynamic { dlssg_dynamic_target() } else { 0.0 },
         };
         // SAFETY: options of the SDK's layout, alive for the call.
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
@@ -1051,9 +1124,29 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            GIVEN.store(1 + u32::from(on) * 8 + try_count + u32::from(dynamic) * 64, Relaxed);
+            DYNAMIC_ON.store(dynamic, Relaxed);
+            static SAID_DYNAMIC: AtomicBool = AtomicBool::new(false);
+            if dynamic && !SAID_DYNAMIC.swap(true, Relaxed) {
+                tracing::info!(
+                    dynamic,
+                    target_fps = dlssg_dynamic_target(),
+                    vsync = crate::host::vsync_requested(),
+                    "Streamline (fork): dynamic multi frame generation (LARP_DLSSG_DYNAMIC; target 0 is the screen's refresh rate)"
+                );
+            }
+            tracing::debug!(on, dynamic, count = try_count, result, "Streamline: DLSS-G options given");
             return Some(try_count);
+        }
+        if dynamic {
+            // Refused: the fixed count for the rest of the run.
+            DYNAMIC_REFUSED.store(true, Relaxed);
+            dynamic = false;
+            tracing::warn!(
+                result,
+                "Streamline (fork): slDLSSGSetOptions refused the dynamic mode; using the fixed count (sl_result.h)"
+            );
+            continue;
         }
         if on && try_count > 1 {
             try_count -= 1;
@@ -1146,6 +1239,15 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
                 dlssg_vsync_supported = vsync_ok,
                 vsync_requested = crate::host::vsync_requested(),
                 "Streamline: DLSS-G VSync support reported"
+            );
+        }
+        // `sl::Boolean`: 0 false, 1 true, 2 invalid.
+        let dynamic = if state.is_dynamic_mfg_supported == 1 { 2 } else { 1 };
+        if DYNAMIC_SUPPORTED.swap(dynamic, Relaxed) != dynamic {
+            tracing::info!(
+                dynamic_mfg_supported = dynamic == 2,
+                wanted = dlssg_dynamic_wanted(),
+                "Streamline (fork): dynamic multi frame generation support reported (LARP_DLSSG_DYNAMIC=1 asks for it)"
             );
         }
         Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
