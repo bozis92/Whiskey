@@ -16099,8 +16099,29 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        // Fork: the window is named after the game ("Grand Theft Auto VI", or
+        // LARP_WINDOW_TITLE; "original" keeps the title's own "Americas"), so
+        // Windows (Game Bar, Alt+Tab, the taskbar) shows the game's name. The
+        // performance figures follow it only with LARP_TITLE_STATS=1; without
+        // them the text is set once per window.
+        static NAME: std::sync::OnceLock<(Option<Vec<u16>>, bool)> = std::sync::OnceLock::new();
+        static NAMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (name, stats) = NAME.get_or_init(|| {
+            let name = std::env::var("LARP_WINDOW_TITLE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "Grand Theft Auto VI".to_string());
+            let name = (!name.trim().eq_ignore_ascii_case("original")).then(|| name.trim().encode_utf16().collect());
+            let stats = std::env::var("LARP_TITLE_STATS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+            (name, stats)
+        });
+        if !*stats && NAMED.swap(hwnd.0 as usize, std::sync::atomic::Ordering::Relaxed) == hwnd.0 as usize {
+            return;
+        }
+        let mut text: Vec<u16> = name.as_deref().unwrap_or(caption).to_vec();
+        if *stats {
+            text.extend(format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame").encode_utf16());
+        }
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
