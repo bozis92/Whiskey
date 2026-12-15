@@ -322,6 +322,10 @@ pub fn run(
     // SAFETY: the mapped title image of this hash and size; no title thread runs
     // yet, and nothing has hooked the weather update.
     unsafe { larp_hle::rainsky::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // Fork: vehicle feedback on the Xbox pads' impulse triggers (LARP_IMPULSE_VEHICLE, on unless 0):
+    // the title's script update hooked, then its script functions checked.
+    unsafe { larp_hle::scripthook::install(&hash, image.base(), image.info().size_of_image as usize) };
+    larp_hle::impulse::install();
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

@@ -205,8 +205,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REBAR_FAST_PATH",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 4] =
-    ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_WEATHER_RAIN_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 5] =
+    ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_WEATHER_RAIN_", "LARP_IMPULSE_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
