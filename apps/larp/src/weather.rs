@@ -36,6 +36,11 @@ struct At {
 
 static AT: OnceLock<At> = OnceLock::new();
 
+/// The weather hooks are in (the rain fix shares the dynamic update).
+pub fn installed() -> bool {
+    AT.get().is_some()
+}
+
 fn at() -> &'static At {
     AT.get().expect("weather hooks installed before title runs")
 }
@@ -948,6 +953,8 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
     orig();
+    // Fork: the rain fix (`crate::rain`), still on the title thread right after the update.
+    unsafe { crate::rain::tick() };
 
     unsafe {
         if !weather_tables_ready(t) {

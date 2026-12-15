@@ -327,6 +327,8 @@ pub fn run(
     unsafe { larp_hle::scripthook::install(&hash, image.base(), image.info().size_of_image as usize) };
     larp_hle::impulse::install();
     crate::weather::install(&hash, image.base());
+    // Fork: VODKA 0.7.5's rain fix (LARP_RAIN_FIX=1), on the weather hook when it is in.
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
