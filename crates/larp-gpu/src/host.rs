@@ -15311,6 +15311,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::wddm_priority::set_resource(&self.device, b, crate::wddm_priority::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -15383,6 +15384,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::wddm_priority::set_resource(&self.device, b, crate::wddm_priority::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -17016,6 +17018,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::wddm_priority::set_resource(&self.device, b, crate::wddm_priority::Priority::Low);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -17089,6 +17092,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::wddm_priority::set_resource(&self.device, b, crate::wddm_priority::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -17141,6 +17145,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::wddm_priority::set_resource(&self.device, b, crate::wddm_priority::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -17193,6 +17198,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        crate::wddm_priority::set_resource(&self.device, buffer, crate::wddm_priority::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -17265,6 +17271,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::wddm_priority::set_heap(&self.device, &heap, crate::wddm_priority::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))

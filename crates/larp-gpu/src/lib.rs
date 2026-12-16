@@ -109,6 +109,7 @@ pub mod streamline;
 pub mod regions;
 pub mod replay;
 mod residency;
+mod wddm_priority;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
