@@ -237,6 +237,11 @@ enum Mode {
     Fast,
     Title,
     Free,
+    /// `tiers` (fork, after larp-more-better 0.6.1): soft CPU sets instead of
+    /// hard masks. The title's and frame threads get Tier A (the P-cores, or
+    /// P + ring E-cores when there are fewer than 16 P-core processors); the
+    /// background workers keep the E-cores (Tier C).
+    Tiers,
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -246,9 +251,10 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
+            Ok("tiers") => Mode::Tiers,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title, free and tiers; fast is used");
                 Mode::Fast
             }
         };
@@ -340,7 +346,7 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Tiers) { chosen() } else { None })
 }
 
 fn chosen() -> Option<usize> {
@@ -365,6 +371,9 @@ fn chosen() -> Option<usize> {
         return None;
     }
     BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    if mode() == Mode::Tiers {
+        TIER_A.store(tier_a_mask(wanted, allowed as u64 & !wanted), Relaxed);
+    }
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
@@ -422,11 +431,99 @@ fn disable_thread_ecoqos(thread: *mut c_void) {
     );
 }
 
+/// Tier A's processors in [`Mode::Tiers`] (0 until [`chosen`] ran).
+static TIER_A: AtomicU64 = AtomicU64::new(0);
+
+/// Tier A: the better cores alone when they have at least 16 processors,
+/// else the better cores and the ring E-cores together (larp-more-better's
+/// `HybridTier::TierA`; L3-less LP-E cores are never given to it: they are
+/// outside the largest L3 domain's `better` and not in `spare`).
+fn tier_a_mask(better: u64, spare: u64) -> u64 {
+    if better.count_ones() >= 16 { better } else { better | spare }
+}
+
+/// One `SYSTEM_CPU_SET_INFORMATION` record: id at 8, group at 12, logical
+/// processor at 14, flags at 19 (bit 0 parked, bit 1 allocated, bit 2
+/// allocated to this process).
+fn cpu_set_ids(mask: u64) -> Vec<u32> {
+    static IDS: OnceLock<[u32; 64]> = OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        let mut ids = [0u32; 64];
+        let get = host!("kernel32.dll", "GetSystemCpuSetInformation": extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32);
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let mut need = 0u32;
+        let _ = get(std::ptr::null_mut(), 0, &mut need, process, 0);
+        if need == 0 || need > 1 << 20 {
+            return ids;
+        }
+        let mut buf = vec![0u8; need as usize];
+        if get(buf.as_mut_ptr(), need, &mut need, process, 0) == 0 {
+            return ids;
+        }
+        let bytes = &buf[..(need as usize).min(buf.len())];
+        let mut off = 0usize;
+        while off + 8 <= bytes.len() {
+            let size = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or_default()) as usize;
+            let kind = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap_or_default());
+            if size < 8 || off + size > bytes.len() {
+                break;
+            }
+            if kind == 0 && size >= 20 {
+                let id = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap_or_default());
+                let group = u16::from_le_bytes(bytes[off + 12..off + 14].try_into().unwrap_or_default());
+                let lp = bytes[off + 14] as usize;
+                let flags = bytes[off + 19];
+                let reserved_for_other = flags & 0x02 != 0 && flags & 0x04 == 0;
+                if group == 0 && lp < 64 && id != 0 && !reserved_for_other {
+                    ids[lp] = id;
+                }
+            }
+            off += size;
+        }
+        ids
+    });
+    (0..64).filter(|&lp| mask & (1 << lp) != 0 && ids[lp] != 0).map(|lp| ids[lp]).collect()
+}
+
+/// [`Mode::Tiers`]: gives `thread` Tier A as soft CPU sets (the scheduler
+/// prefers them; nothing is hard-masked). False when the host refused.
+fn bind_tier_a(thread: *mut c_void) -> bool {
+    let tier = TIER_A.load(Relaxed);
+    let ids = cpu_set_ids(tier);
+    if ids.is_empty() {
+        return false;
+    }
+    let set = host!("kernel32.dll", "SetThreadSelectedCpuSets": extern "system" fn(*mut c_void, *const u32, u32) -> i32);
+    let ok = set(thread, ids.as_ptr(), ids.len() as u32) != 0;
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ok && !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            tier_a = listed(tier),
+            cpu_sets = ids.len(),
+            background = ?background_ecores_mask().map(|m| listed(m as u64)),
+            "thread placement: LARP_CORES=tiers (fork, from larp-more-better 0.6.1); title and frame threads get Tier A as soft CPU sets"
+        );
+    }
+    ok
+}
+
 /// Binds `thread` to [`bound_to`]'s processors, if any, and disables EcoQoS
-/// throttling (`LARP_DISABLE_ECOQOS`, default on).
+/// throttling (`LARP_DISABLE_ECOQOS`, default on). In [`Mode::Tiers`] the
+/// thread gets Tier A's soft CPU sets instead of a hard mask.
 fn bind(thread: *mut c_void, side: Side) {
     disable_thread_ecoqos(thread);
     let Some(mask) = bound_to() else { return };
+    if mode() == Mode::Tiers {
+        if bind_tier_a(thread) {
+            BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+        } else if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused Tier A's CPU sets; the thread runs on all of the process's processors"
+            );
+        }
+        return;
+    }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
