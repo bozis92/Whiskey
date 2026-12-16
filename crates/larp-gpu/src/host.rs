@@ -13461,9 +13461,12 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            // Combine the scratch transition (if needed) with a scoped UAV
-            // barrier on `shadow.buffer` in one call (avoiding a global NULL UAV flush).
-            if *readable {
+            let rain = crate::barriers::rain_barriers_enabled();
+            if rain {
+                crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, *readable);
+            } else if *readable {
+                // Combine the scratch transition (if needed) with a scoped UAV
+                // barrier on `shadow.buffer` in one call (avoiding a global NULL UAV flush).
                 let barriers = [
                     transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
                     uav_barrier_for(&shadow.buffer),
@@ -13473,7 +13476,11 @@ impl HostList {
                 self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            if rain {
+                crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
+            } else {
+                self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            }
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -13550,8 +13557,12 @@ impl HostList {
         self.note_gpu_work();
         let need_uav_barrier = copy_len > 0 && (!elide_pad || shadow.owned());
         // SAFETY: an open list; all buffer ranges verified above.
+        let rain = crate::barriers::rain_barriers_enabled();
+        let src = need_uav_barrier.then_some(&shadow.buffer);
         unsafe {
-            if *readable {
+            if rain {
+                crate::barriers::card_copy_before(self, src, buffer, *readable);
+            } else if *readable {
                 if need_uav_barrier {
                     let barriers = [
                         transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -13571,8 +13582,12 @@ impl HostList {
             if let Some(zsrc) = zeros_src {
                 self.list.CopyBufferRegion(buffer, at + copy_len, zsrc, 0, pad_len);
             }
-            self.list
-                .ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            if rain {
+                crate::barriers::card_copy_after(self, src, buffer);
+            } else {
+                self.list
+                    .ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            }
             *readable = true;
             if copy_len > 0 {
                 self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((

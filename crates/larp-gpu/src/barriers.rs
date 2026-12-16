@@ -107,6 +107,7 @@ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_CLEAR_UAV: u32 = 0x8000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
@@ -1340,6 +1341,112 @@ pub(crate) fn graph_arguments(list: &HostList, args: &ID3D12Resource, before: bo
         access.reverse();
     }
     graph_barrier(list, args, sync, access);
+}
+
+// Fork (from Tequila e0555b4 / VODKA 5b01e30, skuzadev): the card-side
+// copies of promoted constants and padded SRVs read GPU-written shadows. A
+// legacy UAV barrier orders UAV against UAV only and gives the copy no
+// SYNC_COPY / ACCESS_COPY_SOURCE visibility after a compute write, so small
+// GPU counters (the weather particles' alive counts, CS_UpdateDecals and
+// CS_EndUpdate) were read as stale zeros and the falling rain was dropped.
+// `LARP_RAIN_BARRIERS=0` keeps the legacy barriers.
+pub(crate) fn rain_barriers_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = !std::env::var("LARP_RAIN_BARRIERS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        tracing::info!(on, "rain barriers (fork, from Tequila): card-side constant copies use scoped enhanced buffer barriers (LARP_RAIN_BARRIERS)");
+        on
+    })
+}
+
+fn card_copy_barriers_before(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+    dst_was_readable: bool,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let empty = Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX };
+    let mut barriers = [empty; 2];
+    let mut count = 0;
+    if dst_was_readable {
+        barriers[count] = Buffer {
+            sync: [shader_sync, SYNC_COPY],
+            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+            resource: dst,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+fn card_copy_barriers_after(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let mut barriers = [Buffer {
+        sync: [SYNC_COPY, shader_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: dst,
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 1;
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_COPY_SOURCE, ACCESS_COMMON],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+fn card_copy_record(list: &HostList, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
+    };
+    list.note_gpu_barrier_work();
+    // SAFETY: buffer barriers of the SDK's layout on live buffers the caller
+    // holds for the call, on an open list.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
+/// Before a card-side copy from a GPU shadow (`src`, `None` for a zero fill
+/// only) into the list's constants slab `dst`.
+pub(crate) fn card_copy_before(list: &HostList, src: Option<&ID3D12Resource>, dst: &ID3D12Resource, dst_was_readable: bool) {
+    let (barriers, count) = card_copy_barriers_before(list.compute, src.map(Interface::as_raw), dst.as_raw(), dst_was_readable);
+    card_copy_record(list, &barriers[..count]);
+}
+
+/// After that copy: the slab readable as a CBV/SRV again, the shadow back to
+/// COMMON for later GPU writes.
+pub(crate) fn card_copy_after(list: &HostList, src: Option<&ID3D12Resource>, dst: &ID3D12Resource) {
+    let (barriers, count) = card_copy_barriers_after(list.compute, src.map(Interface::as_raw), dst.as_raw());
+    card_copy_record(list, &barriers[..count]);
 }
 
 fn graph_barrier(list: &HostList, buffer: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) {
